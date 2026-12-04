@@ -8,7 +8,7 @@ import {
   terminalChannel,
 } from "../shared/redis-key-patterns";
 
-/** BullMQ queue name — must match @Processor and BullModule.registerQueue */
+/** BullMQ queue name — must match the worker consumer and queue registration */
 export const ASYNC_PROCESSING_QUEUE = "async-processing" as const;
 
 /** BullMQ job name passed to queue.add */

@@ -10,14 +10,14 @@ Full table of contents: [TOC.md](./TOC.md).
 
 ## HTTP API Convention
 
-This book uses a single illustrative prefix for all async-processing HTTP surface. Your project may mount controllers differently; keep route shapes consistent within one deployment.
+This book uses a single illustrative prefix for all async-processing HTTP surface. Route shapes stay consistent within one deployment. Code snippets use ElysiaJS and Bun to show handler shape; the contracts and layer boundaries are framework-neutral.
 
-| Area                          | Controller                                                       | Example path                                                |
-| ----------------------------- | ---------------------------------------------------------------- | ----------------------------------------------------------- |
-| Multipart upload              | `@Controller("app/async-processing")`                            | `POST /app/async-processing/:domainKind/upload`             |
-| Object-store upload           | same controller                                                  | `POST /app/async-processing/:domainKind/upload/s3/initiate` |
-| Deferred start                | same controller                                                  | `POST /app/async-processing/start`                          |
-| Job list, detail, SSE, errors | `@Controller("jobs")` under global prefix `app/async-processing` | `GET /app/async-processing/jobs/:jobId/events`              |
+| Area                          | Route group   | Example path                                                |
+| ----------------------------- | ------------- | ----------------------------------------------------------- |
+| Multipart upload              | Upload routes | `POST /app/async-processing/:domainKind/upload`             |
+| Object-store upload           | Upload routes | `POST /app/async-processing/:domainKind/upload/s3/initiate` |
+| Deferred start                | Start route   | `POST /app/async-processing/start`                          |
+| Job list, detail, SSE, errors | Job routes    | `GET /app/async-processing/jobs/:jobId/events`              |
 
 Full route table: [Appendix C — HTTP Routes](./appendix-c-constants/README.md#http-routes-reference).
 
@@ -75,7 +75,7 @@ flowchart TD
   clientStart["client POST start with uploadSessionId"]
   adapterStart["adapter load session call startProcessing"]
   http202["HTTP 202 jobId manifestId"]
-  workerRun["worker verify sources run DomainRunner"]
+  workerRun["worker process: verify sources, run DomainRunner"]
   sseProgress["client SSE job events"]
   terminal["job phase complete or failed"]
   errorsNdjson["optional GET errors NDJSON when validation_failed"]
@@ -93,11 +93,13 @@ flowchart TD
 
 1. **Upload (Layer 1):** client `POST /app/async-processing/:domainKind/upload`; server stores bytes and saves an `UploadSession` with server-side locators.
 2. **Start (Layer 2):** client `POST /app/async-processing/start` with `uploadSessionId`; adapter maps the session to `StartProcessingInput` and calls `startProcessing`; API returns **HTTP 202** with `{ jobId, manifestId }`.
-3. **Core (Layer 3):** worker claims the job, verifies locators, invokes the registered `DomainRunner`, publishes progress over SSE (`GET /app/async-processing/jobs/:jobId/events`), finalizes the job row.
+3. **Core (Layer 3):** the worker process claims the job, verifies locators, invokes the registered `DomainRunner`, publishes progress over SSE (`GET /app/async-processing/jobs/:jobId/events`), finalizes the job row.
 4. **Domain (Layer 4):** runner parses `io.context`, opens streams, calls format plugins (Layer 5), persists valid data, returns `success` or `validation_failed`.
 5. **Errors (Layer 3):** when `outcome` is `validation_failed`, client downloads persisted errors as **NDJSON** from `GET /app/async-processing/jobs/:jobId/errors`.
 
 Auto-start (upload emits `processing.start-requested`) skips the manual start step; the event adapter calls `startProcessing` directly.
+
+Run the worker in a separate process or container from the HTTP API; see [Layer 3: Process Isolation](./03-async-processing-core-layer/README.md#process-isolation).
 
 ## Responsibilities at a Glance
 

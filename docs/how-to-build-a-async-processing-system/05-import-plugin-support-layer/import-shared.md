@@ -58,7 +58,7 @@ Domain `onRow` / `onLine` handlers receive strings **as trimmed at ingest** — 
 | Invalid JSON or non-object line       | [JSONL plugin](./jsonl.md)                                       | `scopeJsonlError`                     |
 | Business rule failure                 | Domain runner ([Layer 4](../04-domain-business-layer/README.md)) | Same scoping helper as source format  |
 | Persisting errors to DB               | Layer 3 worker                                                   | `ProcessingJobErrorRepository`        |
-| Downloading persisted errors          | Layer 3 controller                                               | `buildProcessingJobErrorsJsonl` below |
+| Downloading persisted errors          | Layer 3 job routes                                               | `buildProcessingJobErrorsJsonl` below |
 
 Plugins and domains append to one in-memory `errors: ErrorDetail[]`. The worker persists when `outcome` is `validation_failed`.
 
@@ -206,7 +206,7 @@ function percentFromCounts(processedCount: number, totalCount: number): number {
 
 ## Job Errors NDJSON
 
-Used by `ProcessingController` for `GET /app/async-processing/jobs/:jobId/errors`. The worker persists structured rows; this helper formats the HTTP response.
+Used by the Layer 3 job routes for `GET /app/async-processing/jobs/:jobId/errors`. The worker persists structured rows; this helper formats the HTTP response.
 
 ```typescript
 type ProcessingJobErrorsHeader = {
@@ -310,7 +310,7 @@ No `index.ts` barrel.
 - [ ] createThrottledDomainProgressReporter for validating_rows / saving_database
 - [ ] Throttled reporter: trailing timer within intervalMs; percent on every emit
 - [ ] flush throttled reporter at phase end (cancel trailing timer, final counts)
-- [ ] buildProcessingJobErrorsJsonl on GET /app/async-processing/jobs/:jobId/errors (Layer 3 controller)
+- [ ] buildProcessingJobErrorsJsonl on GET /app/async-processing/jobs/:jobId/errors (Layer 3 job routes)
 - [ ] Optional error XLSX uses applyDefaultExportedSheetView
 - [ ] No index.ts barrel in import/shared
 ```

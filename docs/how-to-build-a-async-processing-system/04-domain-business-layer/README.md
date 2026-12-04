@@ -16,11 +16,13 @@ VerifiedProcessingSource map + DomainRunnerIo
 
 The domain layer does not start jobs. It runs because the core selected its registered `DomainRunner`.
 
+`DomainRunner.run` must not share the HTTP API event loop; see [Layer 3: Process Isolation](../03-async-processing-core-layer/README.md#process-isolation).
+
 **Greenfield rule:** numbered flows in this chapter describe behavior. **Implementation pattern** blocks show the required code shape. Domains live in dedicated modules per `domainKind`; runners do not start jobs, acquire locks, verify locators, or format HTTP error downloads. Blob retention after the job is app policy — runners neither assume nor rely on Layer 3 deleting sources.
 
 ## Domain Registration
 
-Domains register with `DomainRegistry` during module bootstrap.
+Domains register with `DomainRegistry` during startup.
 
 ```ts
 domainRegistry.register("catalog-import", {
@@ -118,12 +120,12 @@ The worker persists `errors` when `outcome` is `validation_failed`. Clients down
 
 Collect `ErrorDetail` values in memory during the domain run and return them with `validation_failed`. The worker persists them after the runner returns.
 
-| Error kind              | Action                                      |
-| ----------------------- | ------------------------------------------- |
-| Parse-time (plugin)     | `pushError` handler scopes into `errors[]`  |
-| Business rule failure   | Domain appends scoped `ErrorDetail`         |
-| Critical source missing | `throw` — whole job becomes `failed`        |
-| Critical corrupt file   | `throw` when recovery is not possible       |
+| Error kind              | Action                                     |
+| ----------------------- | ------------------------------------------ |
+| Parse-time (plugin)     | `pushError` handler scopes into `errors[]` |
+| Business rule failure   | Domain appends scoped `ErrorDetail`        |
+| Critical source missing | `throw` — whole job becomes `failed`       |
+| Critical corrupt file   | `throw` when recovery is not possible      |
 
 Use `scopeTabularError` for XLSX sources and `scopeJsonlError` for JSONL sources so `sourceId`, `originalName`, and `worksheetName` (tabular only) are set consistently.
 
@@ -185,7 +187,6 @@ The **Implementation pattern** blocks below wire these steps together for a fict
 Pedagogical example — one required XLSX source (`primaryData`). Replace business rules and persistence with your domain logic.
 
 ```typescript
-import { Injectable } from "@nestjs/common";
 import { loadWorkbookFromStream } from "import/plugins/tabular-xlsx/load-workbook-from-stream";
 import { parseSheetRows } from "import/plugins/tabular-xlsx/parse-sheet-rows";
 import { scopeTabularError } from "import/plugins/tabular-xlsx/scope-tabular-errors";
@@ -205,7 +206,6 @@ import type { CatalogRepository } from "./catalog.repository";
 
 type CatalogRow = { sku: string; name: string };
 
-@Injectable()
 export class CatalogImportDomainRunner implements DomainRunner {
   readonly domainKind = CATALOG_IMPORT_DOMAIN_KIND;
 
@@ -330,7 +330,8 @@ function validateCatalogRow(
   context: CatalogImportContext,
 ): string | undefined {
   if (!row.sku) return "SKU is required";
-  if (!/^[A-Z0-9-]+$/.test(row.sku)) return "SKU must be uppercase alphanumeric";
+  if (!/^[A-Z0-9-]+$/.test(row.sku))
+    return "SKU must be uppercase alphanumeric";
   if (!row.name) return "Name is required";
   if (!context.importBatchId) return "importBatchId is required";
   return undefined;
@@ -353,7 +354,7 @@ export const catalogImportSheetSpec = {
 };
 ```
 
-`CatalogRepository.saveRow` is a domain-owned persistence boundary — inject Prisma, a REST client, or an in-memory stub in tests. The runner does not call job APIs.
+`CatalogRepository.saveRow` is a domain-owned persistence boundary; pass Prisma, a REST client, or an in-memory stub in tests. The runner does not call job APIs.
 
 ### Implementation pattern: optional JSONL reference source
 
@@ -411,7 +412,7 @@ if (referenceData) {
 
 Plugin call sites only — see [jsonl.md](../05-import-plugin-support-layer/jsonl.md) for `parseJsonlLines` behavior.
 
-### Implementation pattern: module layout and registration
+### Implementation pattern: domain layout and registration
 
 ```text
 applications/catalog-import/
@@ -419,42 +420,24 @@ applications/catalog-import/
   catalog-import-context.schema.ts
   catalog-import-domain.runner.ts
   catalog.repository.ts              # domain persistence port
-  catalog-import.module.ts
+  register-catalog-import.ts         # startup registration
 ```
 
 ```typescript
-import type { OnModuleInit } from "@nestjs/common";
-import { Module } from "@nestjs/common";
-import { AsyncProcessingModule } from "async-processing/async-processing.module";
-import { DomainRegistry } from "async-processing/async-processing-core/domain-registry.service";
-import {
-  CATALOG_IMPORT_DOMAIN_KIND,
-  catalogImportSourceSpecs,
-  catalogImportUploadPolicy,
-} from "./catalog-import.constants";
-import { CatalogImportDomainRunner } from "./catalog-import-domain.runner";
-import { CatalogRepository } from "./catalog.repository";
-
-@Module({
-  imports: [AsyncProcessingModule],
-  providers: [CatalogImportDomainRunner, CatalogRepository],
-})
-export class CatalogImportModule implements OnModuleInit {
-  constructor(
-    private readonly domainRegistry: DomainRegistry,
-    private readonly catalogImportDomainRunner: CatalogImportDomainRunner,
-  ) {}
-
-  onModuleInit(): void {
-    this.domainRegistry.register(CATALOG_IMPORT_DOMAIN_KIND, {
-      domainRunner: this.catalogImportDomainRunner,
-      sourceSpecs: [...catalogImportSourceSpecs],
-      lockPolicy: { type: "global_singleton" },
-      upload: catalogImportUploadPolicy,
-    });
-  }
+export function registerCatalogImport(
+  domainRegistry: DomainRegistry,
+  catalogRepository: CatalogRepository,
+): void {
+  domainRegistry.register(CATALOG_IMPORT_DOMAIN_KIND, {
+    domainRunner: new CatalogImportDomainRunner(catalogRepository),
+    sourceSpecs: [...catalogImportSourceSpecs],
+    lockPolicy: { type: "global_singleton" },
+    upload: catalogImportUploadPolicy,
+  });
 }
 ```
+
+Call `registerCatalogImport` during startup from both the API and worker entrypoints. The runner is a plain class; no framework module metadata is required.
 
 ```typescript
 export const catalogImportSourceSpecs = [
@@ -477,7 +460,7 @@ export const catalogImportUploadPolicy = {
 } as const;
 ```
 
-Import `CatalogImportModule` from the application root module. The runner injects domain dependencies only — not `ProcessingOrchestratorService`, `DomainRegistry`, or upload stores.
+Import `registerCatalogImport` from the domain module and call it from the application entrypoint. The runner receives domain dependencies only, not `startProcessing`, `DomainRegistry`, or upload stores.
 
 ## Persistence Strategy
 
@@ -492,18 +475,18 @@ In the `catalog-import` pattern above, valid rows are collected during parse, th
 
 ## Rules and Anti-Patterns
 
-| Anti-pattern                                      | Why                                                                 |
-| ------------------------------------------------- | ------------------------------------------------------------------- |
-| Runner calls `startProcessing`                    | Layer 2 adapters own job creation                                   |
-| Runner verifies locators                          | Layer 3 worker verifies once and passes `VerifiedProcessingSource`  |
-| Runner assumes the worker deletes staging blobs   | Blob retention is app policy; neither core nor domain is required to delete |
-| Runner acquires `ActiveJobLock`                   | Layer 3 orchestrator owns lock policy                               |
-| One transaction around the entire import          | Blocks persisting valid rows when some rows fail validation         |
-| Re-trim strings already trimmed at plugin ingest  | Breaks map lookup on stored literals                                |
-| Inline ExcelJS or JSONL parsing in the runner     | Use [xlsx.md](../05-import-plugin-support-layer/xlsx.md) / [jsonl.md](../05-import-plugin-support-layer/jsonl.md) plugins |
-| Return HTTP responses or error files from `run`   | Return `DomainRunResult`; Layer 3 persists and serves NDJSON errors |
-| Duplicate `sourceSpecs` outside registration      | `DomainRegistry` registration is the single contract                |
-| Swallow critical failures as `validation_failed`  | Missing required source or corrupt workbook should `throw`          |
+| Anti-pattern                                     | Why                                                                                                                       |
+| ------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- |
+| Runner calls `startProcessing`                   | Layer 2 adapters own job creation                                                                                         |
+| Runner verifies locators                         | Layer 3 worker verifies once and passes `VerifiedProcessingSource`                                                        |
+| Runner assumes the worker deletes staging blobs  | Blob retention is app policy; neither core nor domain is required to delete                                               |
+| Runner acquires `ActiveJobLock`                  | Layer 3 orchestrator owns lock policy                                                                                     |
+| One transaction around the entire import         | Blocks persisting valid rows when some rows fail validation                                                               |
+| Re-trim strings already trimmed at plugin ingest | Breaks map lookup on stored literals                                                                                      |
+| Inline ExcelJS or JSONL parsing in the runner    | Use [xlsx.md](../05-import-plugin-support-layer/xlsx.md) / [jsonl.md](../05-import-plugin-support-layer/jsonl.md) plugins |
+| Return HTTP responses or error files from `run`  | Return `DomainRunResult`; Layer 3 persists and serves NDJSON errors                                                       |
+| Duplicate `sourceSpecs` outside registration     | `DomainRegistry` registration is the single contract                                                                      |
+| Swallow critical failures as `validation_failed` | Missing required source or corrupt workbook should `throw`                                                                |
 
 ## Domain Invariants
 
@@ -523,7 +506,7 @@ In the `catalog-import` pattern above, valid rows are collected during parse, th
 
 ```text
 - [ ] Domain Zod schema for io.context (Appendix D pattern)
-- [ ] Register domainKind + sourceSpecs + lockPolicy + upload MIME map on module init
+- [ ] Register domainKind + sourceSpecs + lockPolicy + upload MIME map at startup
 - [ ] run(): parse context, guard required sources (throw), init errors[]
 - [ ] reportDomainProgress loading_source per source opened
 - [ ] Plugin call sites only — loadWorkbookFromStream / parseSheetRows / parseJsonlLines
@@ -532,7 +515,7 @@ In the `catalog-import` pattern above, valid rows are collected during parse, th
 - [ ] flush throttled reporter at phase end (trailing timer cancelled, final percent)
 - [ ] Return success vs validation_failed DomainRunResult
 - [ ] Throw only for critical failures
-- [ ] Runner injects domain deps only — not orchestrator or registry
+- [ ] Runner receives domain deps only — not orchestrator or registry
 ```
 
 **Optional multi-source:**

@@ -1,6 +1,6 @@
 # Layer 3: Async Processing Core Layer
 
-The async-processing core begins at `ProcessingOrchestratorService.startProcessing`. It owns job lifecycle, manifest persistence, admission locks, queueing, worker execution, source verification, progress publication, terminal signaling, and error persistence.
+The async-processing core begins at `startProcessing`. It owns job lifecycle, manifest persistence, admission locks, queueing, worker execution, source verification, progress publication, terminal signaling, and error persistence.
 
 ## Boundary
 
@@ -20,28 +20,61 @@ The core never handles upload bytes and never hardcodes domain business rules.
 
 ## Core Storage
 
-| Store             | Role                                                                   |
-| ----------------- | ---------------------------------------------------------------------- |
-| PostgreSQL        | `ProcessingJob`, `ProcessingManifest`, `ProcessingJobError`            |
-| Redis with BullMQ | Queue                                                                  |
-| Redis pub/sub     | Live progress and terminal events                                      |
-| Redis lock        | `global_singleton` admission per `domainKind`                          |
+| Store             | Role                                                                                |
+| ----------------- | ----------------------------------------------------------------------------------- |
+| PostgreSQL        | `ProcessingJob`, `ProcessingManifest`, `ProcessingJobError`                         |
+| Redis with BullMQ | Queue                                                                               |
+| Redis pub/sub     | Live progress and terminal events                                                   |
+| Redis lock        | `global_singleton` admission per `domainKind`                                       |
 | Disk/object store | Input blobs produced by upload or app code; core does not delete them after the job |
 
 ## Main Components
 
-| Component                       | Role                                                                  |
-| ------------------------------- | --------------------------------------------------------------------- |
-| `ProcessingOrchestratorService` | Implements `startProcessing`                                          |
-| `ProcessingJobRepository`       | Creates jobs and manifests, claims/finalizes jobs                     |
-| `ProcessingJobErrorRepository`  | Persists validation errors from domain results                        |
-| `DomainRegistry`                | Maps `domainKind` to runner, source specs, lock policy, upload policy |
-| `ProcessingSourceReader`        | Verifies and opens locators (optional `deleteLocator` helper for apps) |
-| `ProcessingProcessor`           | BullMQ worker                                                         |
-| `ProcessingProgressPublisher`   | Publishes progress and terminal events to Redis                       |
-| `ProcessingProgressSseService`  | Streams job progress to clients                                       |
-| `ProcessingActiveJobLock`       | Redis `SET NX` lock for singleton domains                             |
-| `ProcessingController`          | Job list, job detail, SSE, error download                             |
+| Component                      | Role                                                                   |
+| ------------------------------ | ---------------------------------------------------------------------- |
+| `ProcessingOrchestrator`       | Implements `startProcessing`                                           |
+| `ProcessingJobRepository`      | Creates jobs and manifests, claims/finalizes jobs                      |
+| `ProcessingJobErrorRepository` | Persists validation errors from domain results                         |
+| `DomainRegistry`               | Maps `domainKind` to runner, source specs, lock policy, upload policy  |
+| `ProcessingSourceReader`       | Verifies and opens locators (optional `deleteLocator` helper for apps) |
+| `ProcessingProcessor`          | BullMQ worker                                                          |
+| `ProcessingProgressPublisher`  | Publishes progress and terminal events to Redis                        |
+| `JobEventsStream`              | Builds the SSE `Response` for job progress                             |
+| `ProcessingActiveJobLock`      | Redis `SET NX` lock for singleton domains                              |
+| `ProcessingJobRoutes`          | Job list, job detail, SSE, error download                              |
+
+## Process Isolation
+
+A queue consumer is not a process or thread. Creating a consumer object, setting its concurrency, or awaiting work inside an `async` function does not create CPU parallelism; the consumer callback runs on the event loop of the process that starts it. Deferring work with `setImmediate`, `queueMicrotask`, or a fire-and-forget promise does not create a worker either; the same event loop still executes the job.
+
+A CPU-bound `DomainRunner` (workbook parsing, row building, validation loops) blocks that event loop. If the HTTP API and the queue consumer share a process, `startProcessing` can enqueue the job while the consumer starts immediately. The consumer then keeps the event loop busy, so the `202` response, SSE, polling, and health endpoints can time out even though the job row exists and the import later completes.
+
+Run the consumer in a dedicated process or container:
+
+```mermaid
+---
+config:
+  theme: neo-dark
+---
+flowchart LR
+  api["API process<br/>upload, startProcessing, queue.add"]
+  queue[("Redis / BullMQ")]
+  worker["Worker process<br/>consumer callback, DomainRunner"]
+  db[("PostgreSQL")]
+
+  api -->|"enqueue job"| queue
+  queue -->|"claim job"| worker
+  api --> db
+  worker --> db
+```
+
+This is a deployment boundary; the layer contracts and job lifecycle do not change.
+
+- The API process mounts routes and the orchestrator. It does not start the queue consumer.
+- The worker process starts only the queue consumer, registers the same domains, and has no HTTP listener.
+- Both processes share Redis and PostgreSQL. The queue is the boundary.
+- Scale API and worker independently. The worker's CPU and memory no longer affect HTTP latency or `202` delivery.
+- A worker thread gives a separate event loop but shares the process boundary. Use a separate process for CPU-heavy domains; use a thread only when process isolation is impractical.
 
 ## Persistence Model
 
@@ -223,12 +256,11 @@ Query params: `listProcessingJobsQuerySchema` in [Appendix D](../appendix-d-vali
 
 ## DomainRegistry
 
-`DomainRegistry` is an in-memory map populated at bootstrap. The orchestrator and worker resolve `domainKind` through `getByDomainKind`; domain modules call `register` in `onModuleInit`.
+`DomainRegistry` is an in-memory map populated at bootstrap. The orchestrator and worker resolve `domainKind` through `getByDomainKind`; domain modules call `register` during startup.
 
 ### Implementation pattern: `DomainRegistry`
 
 ```typescript
-@Injectable()
 export class DomainRegistry {
   private readonly registrations = new Map<string, DomainKindRegistration>();
 
@@ -239,14 +271,14 @@ export class DomainRegistry {
   getByDomainKind(domainKind: string): DomainKindRegistration {
     const registration = this.registrations.get(domainKind);
     if (!registration) {
-      throw new NotFoundException(`Unknown domainKind: ${domainKind}`);
+      throw new Error(`Unknown domainKind: ${domainKind}`);
     }
     return registration;
   }
 }
 ```
 
-`DomainKindRegistration` carries `domainRunner`, `sourceSpecs`, `lockPolicy`, and optional `upload` MIME policy. Domain modules inject `DomainRegistry` only — see [Layer 4](../04-domain-business-layer/README.md).
+`DomainKindRegistration` carries `domainRunner`, `sourceSpecs`, `lockPolicy`, and optional `upload` MIME policy. Domain modules receive the registry by constructor or function argument; they do not import upload code. Map `Unknown domainKind` to `404` at the HTTP boundary.
 
 ## Orchestrator Flow
 
@@ -311,12 +343,14 @@ function validateSources(
     if (!spec.required) continue;
     const entry = sources[spec.sourceId];
     if (!entry) {
-      throw new BadRequestException(`Missing required sourceId: ${spec.sourceId}`);
+      throw status(400, {
+        error: `Missing required sourceId: ${spec.sourceId}`,
+      });
     }
     if (entry.sourceId !== spec.sourceId) {
-      throw new BadRequestException(
-        `Source key ${spec.sourceId} must match entry.sourceId ${entry.sourceId}`,
-      );
+      throw status(400, {
+        error: `Source key ${spec.sourceId} must match entry.sourceId ${entry.sourceId}`,
+      });
     }
   }
 }
@@ -450,8 +484,8 @@ The worker does **not** delete source locators after the job. Blob lifecycle is 
 ### Implementation pattern: three try scopes
 
 ```typescript
-@Processor(ASYNC_PROCESSING_QUEUE)
-class ProcessingProcessor extends WorkerHost {
+// Bind this consumer to ASYNC_PROCESSING_QUEUE with your queue library.
+class ProcessingProcessor {
   private lastLeaseRefreshAt = new Map<string, number>();
 
   async process(job: Job<AsyncProcessingJobPayload>) {
@@ -672,78 +706,80 @@ async publishTerminal(jobId: string, phase: "complete" | "failed") {
 }
 ```
 
-### Implementation pattern: SSE subscriber
+### Implementation pattern: SSE stream
 
-Use a **dedicated** Redis subscriber connection per SSE stream (not the shared command client). Nest can expose this as an RxJS `Observable<MessageEvent>`.
+Use a **dedicated** Redis subscriber connection per SSE stream (not the shared command client). Return a streaming `Response`; the HTTP framework only passes it through.
 
 ```typescript
-streamJobEvents(jobId: string): Observable<MessageEvent> {
-  return new Observable((subscriber) => {
-    let idleTimer: ReturnType<typeof setTimeout> | undefined;
-    let sub: Redis | undefined;
+export function buildJobEventsStream(jobId: string): Response {
+  const encoder = new TextEncoder();
+  let subscriber: Redis | undefined;
+  let progressCh = "";
+  let terminalCh = "";
 
-    const progressCh = progressChannel(jobId);
-    const terminalCh = terminalChannel(jobId);
+  return new Response(
+    new ReadableStream({
+      async start(controller) {
+        const send = (data: unknown) => {
+          controller.enqueue(
+            encoder.encode(`data: ${JSON.stringify(data)}\n\n`),
+          );
+        };
 
-    const resetIdleTimer = () => {
-      if (idleTimer) clearTimeout(idleTimer);
-      idleTimer = setTimeout(async () => {
-        const row = await jobRepository.findById(jobId);
-        if (!row) {
-          subscriber.complete();
+        const job = await jobRepository.findById(jobId);
+        if (!job) {
+          controller.error(new Error(`Job not found: ${jobId}`));
           return;
         }
-        subscriber.next({ data: toSnapshot(row) });
-        if (row.phase === "complete" || row.phase === "failed") {
-          subscriber.complete();
+
+        send(toSnapshot(job));
+        if (job.phase === "complete" || job.phase === "failed") {
+          controller.close();
           return;
         }
-        resetIdleTimer();
-      }, SSE_IDLE_TIMEOUT_MS);
-    };
 
-    void (async () => {
-      const job = await jobRepository.findById(jobId);
-      if (!job) {
-        subscriber.error(new NotFoundException(`Job not found: ${jobId}`));
-        return;
-      }
-      if (job.phase === "complete" || job.phase === "failed") {
-        subscriber.next({ data: toSnapshot(job) });
-        subscriber.complete();
-        return;
-      }
+        const sub = new Redis({ host, port, maxRetriesPerRequest: null });
+        subscriber = sub;
+        progressCh = progressChannel(jobId);
+        terminalCh = terminalChannel(jobId);
 
-      sub = new Redis({ host, port, maxRetriesPerRequest: null });
+        const close = async () => {
+          await sub.unsubscribe(progressCh, terminalCh);
+          sub.disconnect();
+          controller.close();
+        };
 
-      const reloadSnapshotAndComplete = async () => {
-        const row = await jobRepository.findById(jobId);
-        if (row) subscriber.next({ data: toSnapshot(row) });
-        subscriber.complete();
-      };
+        sub.on("message", (channel, message) => {
+          if (channel === progressCh) {
+            send(JSON.parse(message));
+          }
+          if (channel === terminalCh) {
+            void jobRepository.findById(jobId).then((row) => {
+              if (row) send(toSnapshot(row));
+              return close();
+            });
+          }
+        });
 
-      sub.on("message", (channel, message) => {
-        if (channel === progressCh) {
-          subscriber.next({ data: JSON.parse(message) });
-          resetIdleTimer();
-        }
-        if (channel === terminalCh) {
-          void reloadSnapshotAndComplete();
-        }
-      });
-      await sub.subscribe(progressCh, terminalCh);
-      subscriber.next({ data: toSnapshot(job) });
-      resetIdleTimer();
-    })();
-
-    return () => {
-      if (idleTimer) clearTimeout(idleTimer);
-      void sub?.unsubscribe(progressCh, terminalCh);
-      sub?.disconnect();
-    };
-  });
+        await sub.subscribe(progressCh, terminalCh);
+      },
+      cancel() {
+        void subscriber?.unsubscribe(progressCh, terminalCh);
+        subscriber?.disconnect();
+      },
+    }),
+    {
+      headers: {
+        "Content-Type": "text/event-stream",
+        "Cache-Control": "no-cache",
+        Connection: "keep-alive",
+      },
+    },
+  );
 }
 ```
+
+When the stream is idle, reload the job snapshot on `SSE_IDLE_TIMEOUT_MS` and close after a terminal phase. Keep that timer in the stream implementation.
 
 ## HTTP API
 
@@ -756,23 +792,15 @@ streamJobEvents(jobId: string): Observable<MessageEvent> {
 
 List query validation: [Appendix D](../appendix-d-validation-schemas/README.md).
 
-### Implementation pattern: `ProcessingController`
+### Implementation pattern: job routes
 
-Mount job routes with `@Controller("jobs")` under global prefix `app/async-processing`. Upload and start use `@Controller("app/async-processing")` in Layer 1 and Layer 2. Parse list query with Zod; map DB rows to a stable JSON DTO; stream SSE through `ProcessingProgressSseService`; serve errors as NDJSON attachment.
+Register the job handlers as one route group. Parse list query with Zod, map DB rows to a stable DTO, return the SSE `Response`, and serve errors as an NDJSON attachment.
 
 ```typescript
-@Controller("jobs")
-export class ProcessingController {
-  constructor(
-    private readonly jobRepository: ProcessingJobRepository,
-    private readonly progressSseService: ProcessingProgressSseService,
-    private readonly jobErrorRepository: ProcessingJobErrorRepository,
-  ) {}
-
-  @Get()
-  async listJobs(@Query() query: unknown) {
+export const processingJobRoutes = new Elysia()
+  .get("/app/async-processing/jobs", async ({ query }) => {
     const parsed = listProcessingJobsQuerySchema.parse(query ?? {});
-    const { jobs, nextCursor } = await this.jobRepository.findMany({
+    const { jobs, nextCursor } = await jobRepository.findMany({
       phases: parsed.phase,
       domainKind: parsed.domainKind,
       limit: parsed.limit,
@@ -783,55 +811,42 @@ export class ProcessingController {
       jobs: jobs.map(mapProcessingJobToResponse),
       nextCursor,
     };
-  }
-
-  @Get(":jobId")
-  async getJob(@Param("jobId") jobId: string) {
-    const job = await this.jobRepository.findById(jobId);
+  })
+  .get("/app/async-processing/jobs/:jobId", async ({ params }) => {
+    const job = await jobRepository.findById(params.jobId);
     if (!job) {
-      throw new NotFoundException(`Processing job not found: ${jobId}`);
+      throw status(404, { error: `Processing job not found: ${params.jobId}` });
     }
     return mapProcessingJobToResponse(job);
-  }
-
-  @Get(":jobId/errors")
-  async getErrors(
-    @Param("jobId") jobId: string,
-    @Res({ passthrough: true }) res: Response,
-  ) {
-    const job = await this.jobRepository.findById(jobId);
+  })
+  .get("/app/async-processing/jobs/:jobId/errors", async ({ params, set }) => {
+    const job = await jobRepository.findById(params.jobId);
     if (!job) {
-      throw new NotFoundException(`Processing job not found: ${jobId}`);
+      throw status(404, { error: `Processing job not found: ${params.jobId}` });
     }
     if (job.outcome !== "validation_failed" || (job.errorCount ?? 0) === 0) {
-      throw new NotFoundException(`No error report for job: ${jobId}`);
+      throw status(404, { error: `No error report for job: ${params.jobId}` });
     }
 
-    const errors = await this.jobErrorRepository.listPayloadsByJobId(jobId);
+    const errors = await jobErrorRepository.listPayloadsByJobId(params.jobId);
     if (errors.length === 0) {
-      throw new NotFoundException(`No error report for job: ${jobId}`);
+      throw status(404, { error: `No error report for job: ${params.jobId}` });
     }
 
-    const body = buildProcessingJobErrorsJsonl({
+    set.headers = {
+      "Content-Type": "application/x-ndjson; charset=utf-8",
+      "Content-Disposition": `attachment; filename="validation-errors-${params.jobId}.jsonl"`,
+    };
+    return buildProcessingJobErrorsJsonl({
       jobId: job.id,
       domainKind: job.domainKind,
       errorCount: job.errorCount ?? errors.length,
       errors,
     });
-
-    res.set({
-      "Content-Type": "application/x-ndjson; charset=utf-8",
-      "Content-Disposition": `attachment; filename="validation-errors-${jobId}.jsonl"`,
-    });
-
-    return body;
-  }
-
-  @Sse(":jobId/events")
-  streamEvents(@Param("jobId") jobId: string): Observable<MessageEvent> {
-    return this.progressSseService.streamJobEvents(jobId);
-  }
-}
+  })
+  .get("/app/async-processing/jobs/:jobId/events", ({ params }) =>
+    buildJobEventsStream(params.jobId),
+  );
 ```
 
 ### Implementation pattern: job response mapper
@@ -865,60 +880,34 @@ When a domain returns `validation_failed`, the worker persists `ErrorDetail[]` t
 
 Serve persisted job errors as NDJSON (`application/x-ndjson`). Optional XLSX exports can be built with shared import utilities, but the worker should persist structured errors, not blobs.
 
-## Nest Module Layout
+## Module Layout
 
-Keep the core in one module. Start adapters import the core module (not the umbrella module) to avoid circular dependencies.
+Keep the core in one folder. Start adapters and job routes depend on the core; the core does not import upload or adapter code.
 
 ```text
 async-processing/
-  async-processing.module.ts          # umbrella — imports core + start adapters
-  async-processing-core/
-    async-processing-core.module.ts
-    processing-orchestrator.service.ts
+  core/
+    processing-orchestrator.ts
     processing.processor.ts
     processing-job.repository.ts
     processing-job-error.repository.ts
     processing-active-job.lock.ts
     processing-source.reader.ts
-    processing-progress-publisher.service.ts
-    processing-progress-sse.service.ts
-    processing.controller.ts
+    processing-progress-publisher.ts
     processing-job-response.mapper.ts
     list-processing-jobs.schema.ts
-    domain-registry.service.ts
+    domain-registry.ts
+  routes/
+    processing-job.routes.ts
   start-processing-adapters/          # Layer 2 — separate chapter
+    start-processing.routes.ts
 ```
 
-```typescript
-@Module({
-  imports: [
-    PrismaModule,
-    RedisModule,
-    BullModule.registerQueue({ name: ASYNC_PROCESSING_QUEUE }),
-  ],
-  controllers: [ProcessingController],
-  providers: [
-    ProcessingOrchestratorService,
-    ProcessingJobRepository,
-    ProcessingJobErrorRepository,
-    ProcessingSourceReader,
-    ProcessingActiveJobLock,
-    ProcessingProgressPublisher,
-    ProcessingProgressSseService,
-    ProcessingProcessor,
-    DomainRegistry,
-  ],
-  exports: [
-    ProcessingOrchestratorService,
-    DomainRegistry,
-    ProcessingJobRepository,
-    ProcessingJobErrorRepository,
-  ],
-})
-export class AsyncProcessingCoreModule {}
-```
+Compose the HTTP routes at the API entrypoint with `new Elysia().use(processingJobRoutes).use(startProcessingRoutes)`. Pass repositories, the registry, the queue producer, and the lock service explicitly; no framework-specific module metadata is required.
 
-`DomainRegistry` is populated at app bootstrap — each domain module registers its runner, `sourceSpecs`, lock policy, and optional upload MIME policy. Domain modules inject `DomainRegistry` only; they do not import upload code.
+Start the queue consumer from a worker-only entrypoint. If the HTTP API entrypoint also starts it, CPU-bound domain work runs on the API event loop. The API entrypoint provides the routes, orchestrator, repositories, and `DomainRegistry`; the worker entrypoint starts the consumer and registers the same domains.
+
+`DomainRegistry` is populated at startup: each domain registers its runner, `sourceSpecs`, lock policy, and optional upload MIME policy. Domain modules receive the registry by constructor or function argument; they do not import upload code.
 
 ## Core Invariants
 
@@ -928,6 +917,8 @@ export class AsyncProcessingCoreModule {}
 - Manifest locators are frozen before enqueue.
 - BullMQ payload carries references only.
 - Worker claims jobs with a single-winner conditional update.
+- HTTP API and CPU-bound domain work have separate event loops.
+- HTTP `202` means the job was enqueued; it does not guarantee the response reaches the client before the consumer starts.
 - Worker verifies locators before domain run.
 - Domain run and finalize are not wrapped in one broad catch.
 - Successful domain results must not be overwritten as failed because terminal publication failed.
@@ -936,23 +927,25 @@ export class AsyncProcessingCoreModule {}
 
 ## Rules and Anti-Patterns
 
-| Rule                                                                  | Rationale                                            |
-| --------------------------------------------------------------------- | ---------------------------------------------------- |
-| Boundary at `startProcessing`                                         | Upload types and session trust stay in Layers 1–2    |
-| Job history in DB                                                     | Redis is for queue, lock, and live progress only     |
-| One repo for job + manifest                                           | Avoid drift between parallel manifest stores         |
-| Verify once in worker                                                 | Domain gets `VerifiedProcessingSource` only          |
-| `attempts: 1` plus idempotency guard                                  | No double domain runs after finalize                 |
-| `claimProcessingPhase` via conditional `updateMany`                   | Single-winner `queued` to `processing`               |
-| `global_singleton`: Redis lock plus `refreshLease`                    | BullMQ concurrency is not domain admission           |
-| `finally`: release when terminal and `isHeldBy`                       | Never release while phase is `processing`            |
-| Core does not delete source locators                                  | Blob lifecycle is app policy; locators are opaque inputs |
-| Separate catches: domain vs post-domain finalize                      | Broad catch overwrites successful terminal rows      |
-| Queue refs only (`manifestId`)                                        | No bytes, buffers, or full `sources` on BullMQ       |
-| `ActiveJobConflictError` in lock service                              | Layer 2 adapter maps to HTTP 409                     |
-| Lock after `createQueued`                                             | Rollback target exists on acquire or enqueue failure |
-| Redis pub/sub for live progress                                       | Do not persist every progress tick to DB             |
-| No domain business code in core                                       | Domains register via `DomainRegistry` only           |
+| Rule                                                     | Rationale                                                        |
+| -------------------------------------------------------- | ---------------------------------------------------------------- |
+| Boundary at `startProcessing`                            | Upload types and session trust stay in Layers 1–2                |
+| Job history in DB                                        | Redis is for queue, lock, and live progress only                 |
+| One repo for job + manifest                              | Avoid drift between parallel manifest stores                     |
+| Verify once in worker                                    | Domain gets `VerifiedProcessingSource` only                      |
+| `attempts: 1` plus idempotency guard                     | No double domain runs after finalize                             |
+| `claimProcessingPhase` via conditional `updateMany`      | Single-winner `queued` to `processing`                           |
+| `global_singleton`: Redis lock plus `refreshLease`       | BullMQ concurrency is not domain admission                       |
+| `finally`: release when terminal and `isHeldBy`          | Never release while phase is `processing`                        |
+| Core does not delete source locators                     | Blob lifecycle is app policy; locators are opaque inputs         |
+| Separate catches: domain vs post-domain finalize         | Broad catch overwrites successful terminal rows                  |
+| Queue refs only (`manifestId`)                           | No bytes, buffers, or full `sources` on BullMQ                   |
+| `ActiveJobConflictError` in lock service                 | Layer 2 adapter maps to HTTP 409                                 |
+| Lock after `createQueued`                                | Rollback target exists on acquire or enqueue failure             |
+| Redis pub/sub for live progress                          | Do not persist every progress tick to DB                         |
+| Start the queue consumer from a worker-only entrypoint   | CPU-bound `DomainRunner` work must not block the HTTP event loop |
+| Do not use `setImmediate` or fire-and-forget as a worker | The job still runs on the API event loop                         |
+| No domain business code in core                          | Domains register via `DomainRegistry` only                       |
 
 ## Checklist
 
@@ -966,10 +959,12 @@ export class AsyncProcessingCoreModule {}
 - [ ] DomainRegistry register/getByDomainKind
 - [ ] ActiveJobLock: SET NX, stale recovery, Lua release, refreshLease
 - [ ] Worker: three try scopes — pre-domain, domain, post-domain finalize
+- [ ] Queue consumer starts from a worker-only entrypoint (no HTTP listener)
+- [ ] API event loop has no CPU-bound DomainRunner work; not even via `setImmediate`
 - [ ] buildVerifiedSources before domainRunner.run
 - [ ] finally releases lock only when terminal + isHeldBy
 - [ ] finalizeSuccess persists batched errors when validation_failed
-- [ ] ProcessingController: list, detail, SSE, NDJSON errors
+- [ ] Job routes: list, detail, SSE, NDJSON errors
 - [ ] listProcessingJobsQuerySchema Zod parse on GET /app/async-processing/jobs
 - [ ] Dedicated Redis subscriber per SSE stream; idle DB reload fallback
 - [ ] BullMQ payload refs only (jobId, domainKind, manifestId)

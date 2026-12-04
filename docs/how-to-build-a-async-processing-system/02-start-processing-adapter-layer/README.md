@@ -1,6 +1,6 @@
 # Layer 2: Start Processing Adapter Layer
 
-The adapter layer is the trigger boundary for async processing. It converts trusted server-side upload/session/event data into `StartProcessingInput`, then calls `ProcessingOrchestratorService.startProcessing`.
+The adapter layer is the trigger boundary for async processing. It converts trusted server-side upload/session/event data into `StartProcessingInput`, then calls `startProcessing`.
 
 ## Boundary
 
@@ -13,7 +13,7 @@ UploadSession or trusted in-process event
 
 Only adapters call `startProcessing`.
 
-**Greenfield rule:** numbered flows in this chapter describe behavior. **Implementation pattern** blocks show the required code shape. Controllers and event subscribers stay thin; adapters own parse, session load, mapping, and `startProcessing`.
+**Greenfield rule:** numbered flows in this chapter describe behavior. **Implementation pattern** blocks show the required code shape. HTTP handlers and event subscribers stay thin; adapters own parse, session load, mapping, and `startProcessing`.
 
 ## Architecture
 
@@ -30,8 +30,8 @@ flowchart TD
   store["save UploadSession"]
   ret["return uploadSessionId"]
   emit["emit processing.start-requested"]
-  apiCtrl["API controller POST start"]
-  eventSub["event subscriber OnEvent"]
+  apiCtrl["API route POST start"]
+  eventSub["event subscriber"]
   apiAdp["API adapter load session validate"]
   eventAdp["event adapter validate"]
   boundary["startProcessing"]
@@ -116,6 +116,8 @@ On success:
 { "jobId": "...", "manifestId": "..." }
 ```
 
+`202` confirms that the job was enqueued; it does not confirm that the response was flushed before the worker started. Keep CPU-bound domain work out of the API process; see [Layer 3: Process Isolation](../03-async-processing-core-layer/README.md#process-isolation).
+
 On active global singleton conflict:
 
 ```http
@@ -145,7 +147,7 @@ Ingest rules (Layer 1): server owns `path` and `key`; no HEAD/stat at ingest; in
 
 ## UploadSessionStore
 
-Inject `UploadSessionStore` into upload modules and API adapters. Upload ingest calls `save`; adapters call `get` and `consume`.
+Pass `UploadSessionStore` to upload modules and API adapters. Upload ingest calls `save`; adapters call `get` and `consume`.
 
 Redis is a typical backing store. Key: `uploadSessionKey(uploadSessionId)` from [Appendix C](../appendix-c-constants/README.md). TTL on `save` should match `expiresAt`.
 
@@ -210,7 +212,7 @@ function mapSessionSourcesToStartInput(
 ): StartProcessingInput {
   const entries = Object.entries(sessionSources);
   if (entries.length === 0) {
-    throw new BadRequestException("At least one source is required");
+    throw status(400, { error: "At least one source is required" });
   }
 
   return {
@@ -218,9 +220,9 @@ function mapSessionSourcesToStartInput(
     sources: Object.fromEntries(
       entries.map(([key, entry]) => {
         if (key !== entry.sourceId) {
-          throw new BadRequestException(
-            `sourceId mismatch: ${key} vs ${entry.sourceId}`,
-          );
+          throw status(400, {
+            error: `sourceId mismatch: ${key} vs ${entry.sourceId}`,
+          });
         }
         return [
           key,
@@ -259,19 +261,19 @@ Adapters do **not** duplicate registry `sourceSpecs` rules.
 
 ## Entry Points and Adapters
 
-Controllers and subscribers forward **raw** input (`unknown`). Only adapters call `processingOrchestrator.startProcessing`.
+HTTP handlers and event subscribers forward **raw** input (`unknown`). Only adapters call `processingOrchestrator.startProcessing`.
 
-### Implementation pattern: API controller
+### Implementation pattern: start route
 
 ```typescript
-@Controller("app/async-processing")
-class StartProcessingController {
-  @Post("start")
-  @HttpCode(202)
-  async start(@Body() body: unknown) {
-    return this.apiStartProcessingAdapter.handle(body);
-  }
-}
+export const startProcessingRoutes = new Elysia().post(
+  "/app/async-processing/start",
+  async ({ body, set }) => {
+    const result = await apiStartProcessingAdapter.handle(body);
+    set.status = 202;
+    return result;
+  },
+);
 ```
 
 ### Implementation pattern: API adapter
@@ -284,13 +286,13 @@ class ApiStartProcessingAdapter {
     const body = startApiBodySchema.parse(raw);
     const session = await uploadSessionStore.get(body.uploadSessionId);
     if (!session) {
-      throw new NotFoundException("Upload session expired or unknown");
+      throw status(404, { error: "Upload session expired or unknown" });
     }
 
     if (body.domainKind && body.domainKind !== session.domainKind) {
-      throw new BadRequestException(
-        `domainKind does not match session: expected ${session.domainKind}`,
-      );
+      throw status(400, {
+        error: `domainKind does not match session: expected ${session.domainKind}`,
+      });
     }
 
     // Optional idempotency mode: return stored ids when set (omit consume in that mode)
@@ -309,7 +311,7 @@ class ApiStartProcessingAdapter {
       return result;
     } catch (error) {
       if (error instanceof ActiveJobConflictError) {
-        throw new ConflictException({
+        throw status(409, {
           code: PROCESSING_ACTIVE_JOB_ERROR_CODE,
           message: `A processing job is already active for domainKind ${input.domainKind}`,
         });
@@ -322,13 +324,13 @@ class ApiStartProcessingAdapter {
 
 ### Implementation pattern: event subscriber
 
+Register the subscriber once at the app entrypoint. The event bus is an in-process abstraction; adapt it to the runtime you use.
+
 ```typescript
-@Injectable()
-class ProcessingStartRequestedListener {
-  @OnEvent(PROCESSING_START_REQUESTED_EVENT)
-  async onProcessingStartRequested(payload: unknown) {
-    await this.eventStartProcessingAdapter.handle(payload);
-  }
+function subscribeStartProcessingEvents(eventBus: EventBus) {
+  eventBus.subscribe(PROCESSING_START_REQUESTED_EVENT, (payload) => {
+    void eventStartProcessingAdapter.handle(payload);
+  });
 }
 ```
 
@@ -340,8 +342,6 @@ Use `PROCESSING_START_REQUESTED_EVENT` from [Appendix C](../appendix-c-constants
 
 ```typescript
 class EventStartProcessingAdapter {
-  private readonly logger = new Logger(EventStartProcessingAdapter.name);
-
   async handle(
     raw: unknown,
   ): Promise<{ jobId: string; manifestId: string } | void> {
@@ -350,7 +350,7 @@ class EventStartProcessingAdapter {
       return await processingOrchestrator.startProcessing(input);
     } catch (error) {
       if (error instanceof ActiveJobConflictError) {
-        this.logger.warn(
+        console.warn(
           `Skipped autoStart for ${input.domainKind}: active job already running`,
         );
         return;
@@ -386,45 +386,30 @@ Upload progress (Layer 1) is separate from job SSE ([Layer 3](../03-async-proces
 
 Object-store uploads (S3/COS) default to deferred — no `autoStart` unless explicitly designed.
 
-## Nest Module Layout
+## Module Layout
 
-`StartProcessingAdaptersModule` imports `AsyncProcessingCoreModule` (not the umbrella async module) to avoid circular dependencies. Upload modules import this module (or `UploadSessionStore` via its export) to call `save`.
+Keep start adapters separate from the core and from upload code. Upload code receives `UploadSessionStore` from the adapter module; adapters receive the orchestrator and store explicitly.
 
 ```text
 async-processing/
-  async-processing.module.ts              # umbrella — imports core + adapters
-  async-processing-core/                  # Layer 3
+  core/                                   # Layer 3
   start-processing-adapters/
-    start-processing-adapters.module.ts
     upload-session.types.ts
     upload-session.store.ts
     start-processing-input.schema.ts      # or link Appendix D copies
     map-session-sources-to-start-input.ts
-    start-processing.controller.ts
+    start-processing.routes.ts
     api-start-processing.adapter.ts
-    processing-start-requested.listener.ts
+    processing-start-requested.subscriber.ts
     event-start-processing.adapter.ts
   upload/                                 # Layer 1 — separate chapter
 ```
 
-```typescript
-@Module({
-  imports: [AsyncProcessingCoreModule, RedisModule],
-  controllers: [StartProcessingController],
-  providers: [
-    UploadSessionStore,
-    ApiStartProcessingAdapter,
-    EventStartProcessingAdapter,
-    ProcessingStartRequestedListener,
-  ],
-  exports: [UploadSessionStore],
-})
-export class StartProcessingAdaptersModule {}
-```
+Compose `startProcessingRoutes` at the HTTP entrypoint with `new Elysia().use(startProcessingRoutes)`. Register `subscribeStartProcessingEvents` at the same entrypoint. No framework-specific module metadata is required.
 
 ## Adapter Invariants
 
-- Controllers and subscribers stay thin.
+- HTTP handlers and subscribers stay thin.
 - API and event adapters are the only callers of `startProcessing`.
 - Deferred start trusts only server-stored sessions.
 - API start consumes a session only after successful `startProcessing`.
@@ -440,7 +425,7 @@ export class StartProcessingAdaptersModule {}
 | ----------------------------------------------------- | ----------------------------------------------------------------- |
 | Trust client-supplied `locator` on `POST .../start`   | Forged paths or keys — use `uploadSessionId`                      |
 | Upload code calls `startProcessing`                   | Adapters only                                                     |
-| Controller or subscriber calls `startProcessing`      | Delegate to adapter                                               |
+| HTTP handler or subscriber calls `startProcessing`    | Delegate to adapter                                               |
 | Skip adapter normalization                            | Adapters own parse and session resolve                            |
 | HEAD/stat at ingest                                   | Worker verifies in Layer 3                                        |
 | Swallow `ActiveJobConflictError` on API start         | Map to HTTP `409`                                                 |
@@ -458,7 +443,7 @@ export class StartProcessingAdaptersModule {}
 - [ ] startApiBodySchema.strict() — uploadSessionId only on POST .../start
 - [ ] Consume session after successful startProcessing (or startedJobId idempotency)
 - [ ] Keep session on start failure so client can retry
-- [ ] API adapter: ActiveJobConflictError → 409; controller @HttpCode(202)
+- [ ] API adapter: `ActiveJobConflictError` maps to `409`; route handler sets `202`
 - [ ] Event adapter: ActiveJobConflictError → log warn + return
 - [ ] mapSessionSourcesToStartInput + processingStartRequestedSchema for event path
 ```

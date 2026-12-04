@@ -99,7 +99,7 @@ Chapter: [Layer 2](../02-start-processing-adapter-layer/README.md)
 
 ### Orchestrator source validation (not Zod)
 
-`ProcessingOrchestratorService.startProcessing` validates `StartProcessingInput.sources` against `DomainKindRegistration.sourceSpecs`:
+`startProcessing` validates `StartProcessingInput.sources` against `DomainKindRegistration.sourceSpecs`:
 
 - Every `required: true` spec must have a matching `sources[sourceId]`.
 - Each entry's `sourceId` must match its map key.

@@ -26,15 +26,15 @@ The upload layer stops before `startProcessing`.
 | Build `UploadSessionSources`                                                | `mapSessionSourcesToStartInput`, `POST /app/async-processing/start` |
 | `LocalUploadSession` form fields                                            | Session consume after successful start                              |
 
-Inject `UploadSessionStore` from Layer 2 — do not duplicate session persistence in upload modules.
+Receive `UploadSessionStore` from Layer 2; do not duplicate session persistence in upload modules.
 
 Types: [Appendix B](../appendix-b-shared-types/README.md). Constants: [Appendix C](../appendix-c-constants/README.md). Object-store request Zod: [Appendix D](../appendix-d-validation-schemas/README.md).
 
 ## Local Multipart Upload
 
-Use local multipart upload when a browser or API client posts files to NestJS with `multipart/form-data`. Small or medium files where server disk is acceptable.
+Use local multipart upload when a browser or API client sends `multipart/form-data` and server disk is acceptable. Prefer it for small or medium files.
 
-**Upload progress:** Nest stream metering — not job SSE ([Layer 3](../03-async-processing-core-layer/README.md)).
+**Upload progress:** transport-level progress reporting, not job SSE ([Layer 3](../03-async-processing-core-layer/README.md)).
 
 Staging paths under `temp/processing-uploads` are often disposable **to the application**, but [Layer 3](../03-async-processing-core-layer/README.md) does **not** delete them after a job. Blob retention is app policy (TTL, GC, domain post-step, or an optional demo cleanup) — not part of the async-processing contract.
 
@@ -89,7 +89,7 @@ flowchart LR
   multipart["POST multipart upload"]
   fail["fail cleanup disk"]
   ret["save UploadSession return uploadSessionId"]
-  apiCtrl["API controller POST start"]
+  apiCtrl["API route POST start"]
   apiAdp["API adapter"]
   boundary["startProcessing"]
 
@@ -122,39 +122,34 @@ flowchart LR
   eventAdp -.-> boundary
 ```
 
-### Implementation pattern: controller
+### Implementation pattern: upload route
 
-Resolve full `DomainKindRegistration` (not only `sourceSpecs`) — includes optional `upload` MIME policy.
+Resolve the full `DomainKindRegistration` (not only `sourceSpecs`); it includes the optional upload MIME policy. Elysia validates the body and exposes the multipart `FormData` through `request.formData()`.
 
 ```typescript
-@Controller("app/async-processing")
-class LocalMultipartUploadController {
-  @Post(":domainKind/upload")
-  @UseInterceptors(AnyFilesInterceptor(createLocalMultipartMulterOptions()))
-  async upload(
-    @Param("domainKind") domainKindFromRoute: string,
-    @UploadedFiles() uploadedFiles: Express.Multer.File[] | undefined,
-    @Body() body: Record<string, string | undefined>,
-    @Req() req: RequestWithSessionId,
-  ) {
-    const registration = domainRegistry.getByDomainKind(domainKindFromRoute);
+export const uploadRoutes = new Elysia().post(
+  "/app/async-processing/:domainKind/upload",
+  async ({ params, request }) => {
+    const form = await request.formData();
+    const registration = domainRegistry.getByDomainKind(params.domainKind);
+
     const session: LocalUploadSession = {
-      domainKind: domainKindFromRoute,
-      autoStart: body.autoStart === "true",
-      uploadSessionId: body.uploadSessionId,
-      context: buildUploadSessionContextFromMultipartBody(
-        body,
+      domainKind: params.domainKind,
+      autoStart: form.get("autoStart") === "true",
+      uploadSessionId: readFormString(form, "uploadSessionId"),
+      context: buildUploadSessionContextFromMultipart(
+        form,
         registration.sourceSpecs.map((spec) => spec.sourceId),
       ),
     };
+
     return localMultipartUploadService.handleUpload(
-      groupUploadedFiles(uploadedFiles),
+      groupUploadedFiles(form),
       session,
       registration,
-      req,
     );
-  }
-}
+  },
+);
 ```
 
 File field names are `sourceId` values. Form fields `autoStart` and optional `uploadSessionId` are reserved ([Appendix C](../appendix-c-constants/README.md)). Extra non-file fields become `context`.
@@ -162,74 +157,85 @@ File field names are `sourceId` values. Form fields `autoStart` and optional `up
 ### Implementation pattern: multipart context
 
 ```typescript
-function buildUploadSessionContext(
-  fields: Record<string, string | undefined>,
-): Record<string, unknown> | undefined {
-  const context: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(fields)) {
-    const trimmed = value?.trim();
-    if (trimmed) context[key] = trimmed;
-  }
-  return Object.keys(context).length > 0 ? context : undefined;
+function readFormString(form: FormData, key: string): string | undefined {
+  const value = form.get(key);
+  return typeof value === "string" ? value.trim() || undefined : undefined;
 }
 
-function buildUploadSessionContextFromMultipartBody(
-  body: Record<string, string | undefined>,
+function readMultipartFields(form: FormData): Record<string, string> {
+  const fields: Record<string, string> = {};
+  for (const [key, value] of form.entries()) {
+    if (typeof value === "string") fields[key] = value;
+  }
+  return fields;
+}
+
+function buildUploadSessionContextFromMultipart(
+  form: FormData,
   sourceFieldNames: readonly string[],
 ): Record<string, unknown> | undefined {
   const reserved = new Set([...UPLOAD_FORM_RESERVED_KEYS, ...sourceFieldNames]);
-  const fields: Record<string, string | undefined> = {};
-  for (const [key, value] of Object.entries(body)) {
-    if (!reserved.has(key)) fields[key] = value;
+  const context: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(readMultipartFields(form))) {
+    if (!reserved.has(key) && value.trim()) context[key] = value.trim();
   }
-  return buildUploadSessionContext(fields);
+  return Object.keys(context).length > 0 ? context : undefined;
 }
 ```
 
-### Implementation pattern: Multer disk storage
+### Implementation pattern: disk staging
 
-Use `diskStorage`, not memory storage. Stash resolved `uploadSessionId` on the request so every file in one POST shares the same session folder.
+Validate size before writing. Stream or buffer depending on the runtime; for large files, prefer direct-to-object-store uploads instead of buffering the whole body.
 
 ```typescript
-function createLocalMultipartMulterOptions() {
-  const uploadBaseDir =
-    process.env[PROCESSING_UPLOAD_BASE_DIR_ENV] ??
-    join(process.cwd(), "temp", "processing-uploads");
-  const maxFileSizeBytes =
+type UploadedFile = {
+  name: string;
+  type: string;
+  size: number;
+  arrayBuffer(): Promise<ArrayBuffer>;
+};
+
+async function saveUploadedFile(input: {
+  uploadBaseDir: string;
+  uploadSessionId: string;
+  sourceId: string;
+  file: UploadedFile;
+}): Promise<string> {
+  const maxBytes =
     Number(process.env[PROCESSING_UPLOAD_MAX_BYTES_ENV]) ??
     DEFAULT_UPLOAD_MAX_BYTES;
+  if (input.file.size > maxBytes) {
+    throw new Error("File size too large");
+  }
 
-  return {
-    limits: { fileSize: maxFileSizeBytes },
-    storage: diskStorage({
-      destination: async (req, _file, cb) => {
-        const sessionId =
-          req.body?.uploadSessionId?.trim() ||
-          req[RESOLVED_UPLOAD_SESSION_ID] ||
-          nanoid();
-        req[RESOLVED_UPLOAD_SESSION_ID] = sessionId;
-        const dir = join(uploadBaseDir, sessionId);
-        await mkdir(dir, { recursive: true });
-        cb(null, dir);
-      },
-      filename: (_req, file, cb) => {
-        const ext =
-          extensionFromOriginalName(file.originalname) ||
-          extensionFromMime(file.mimetype);
-        cb(null, `${file.fieldname}-${nanoid()}${ext}`);
-      },
-    }),
-  };
+  const dir = join(input.uploadBaseDir, input.uploadSessionId);
+  await mkdir(dir, { recursive: true });
+  const extension =
+    extensionFromOriginalName(input.file.name) ||
+    extensionFromMime(input.file.type);
+  const path = join(dir, `${input.sourceId}-${nanoid()}${extension}`);
+
+  await writeFile(path, Buffer.from(await input.file.arrayBuffer()));
+  return path;
 }
 ```
+
+Set `uploadBaseDir` from `PROCESSING_UPLOAD_BASE_DIR_ENV` or the app temp directory. Keep every file in one POST under the same `uploadSessionId` folder.
 
 ### Implementation pattern: build sources and MIME check
 
 Validate each file against `registration.upload.allowedMimeBySourceId` when present. Default tabular allowlist when the domain omits upload policy — `DEFAULT_TABULAR_XLSX_MIMES` in [Appendix C](../appendix-c-constants/README.md):
 
 ```typescript
+type StagedFile = {
+  path: string;
+  originalName: string;
+  mimeType: string;
+  size: number;
+};
+
 function buildUploadSessionSources(
-  filesBySourceId: Record<string, Express.Multer.File>,
+  filesBySourceId: Record<string, StagedFile>,
   sourceSpecs: readonly SourceSpec[],
   options?: {
     allowedMimeBySourceId?: Record<string, readonly string[]>;
@@ -248,25 +254,30 @@ function buildUploadSessionSources(
 
 ```typescript
 async handleUpload(
-  files: Record<string, Express.Multer.File[] | undefined>,
+  files: Record<string, UploadedFile[] | undefined>,
   session: LocalUploadSession,
   registration: DomainKindRegistration,
-  req: RequestWithSessionId,
 ): Promise<{ uploadSessionId: string } | { accepted: true }> {
+  const uploadSessionId = session.uploadSessionId?.trim() || nanoid();
   const savedPaths: string[] = [];
   try {
-    // Validate sourceSpecs: required/optional counts, reject unknown field names
-    const sources = buildUploadSessionSources(filesBySourceId, sourceSpecs, {
-      allowedMimeBySourceId: registration.upload?.allowedMimeBySourceId,
-      defaultAllowedMimeTypes: registration.upload?.defaultAllowedMimeTypes,
+    // Validate sourceSpecs: required/optional counts, reject unknown field names.
+    const filesBySourceId = await stageUploadedFiles({
+      files,
+      uploadSessionId,
+      savedPaths,
     });
-    const uploadSessionId =
-      req[RESOLVED_UPLOAD_SESSION_ID] ??
-      session.uploadSessionId?.trim() ??
-      nanoid();
+    const sources = buildUploadSessionSources(
+      filesBySourceId,
+      registration.sourceSpecs,
+      {
+        allowedMimeBySourceId: registration.upload?.allowedMimeBySourceId,
+        defaultAllowedMimeTypes: registration.upload?.defaultAllowedMimeTypes,
+      },
+    );
 
     if (session.autoStart) {
-      eventEmitter.emit(PROCESSING_START_REQUESTED_EVENT, {
+      eventBus.publish(PROCESSING_START_REQUESTED_EVENT, {
         domainKind: session.domainKind,
         sources,
         context: session.context,
@@ -484,7 +495,7 @@ The upload layer builds `UploadSession` and `UploadSessionSources`. Persist via 
 
 `context` holds non-file form fields (for example `yearMonth`, `timezone`). Local uploads use `SourceLocator` with `kind: "local"`; object-store uploads use `kind: "object"` with `provider`, `bucket`, and `key`.
 
-`declaredSizeBytes` comes from Multer `file.size` or client complete payload. The worker verifies size later.
+`declaredSizeBytes` comes from the multipart `File.size` or client complete payload. The worker verifies size later.
 
 Example object locator entry:
 
@@ -515,22 +526,22 @@ If any upload step fails after bytes were written:
 
 Run cheap validation before the first disk write when possible.
 
-## Nest Module Layout
+## Module Layout
 
-Upload code lives outside domain modules. Domains only register `upload` policy on `DomainRegistry` ([Layer 4](../04-domain-business-layer/README.md)).
+Upload code lives outside domain modules. Domains only register the `upload` policy on `DomainRegistry` ([Layer 4](../04-domain-business-layer/README.md)).
 
 ```text
 upload/
   local-multipart/
     local-upload-session.types.ts
-    local-multipart-upload.controller.ts
+    local-multipart-upload.routes.ts
     local-multipart-upload.service.ts
-    multer-disk-storage.factory.ts
+    staged-file.store.ts
     build-upload-session-sources.ts
     build-upload-session-context.ts
     rollback-saved-paths.ts
   object-store/
-    object-store-upload.controller.ts
+    object-store-upload.routes.ts
     object-store-upload.service.ts
     pending-object-upload.store.ts
     s3-presigned-put.service.ts
@@ -541,29 +552,7 @@ upload/
 start-processing-adapters/          # Layer 2 — UploadSessionStore shared by all paths
 ```
 
-```typescript
-@Module({
-  imports: [AsyncProcessingModule], // or import UploadSessionStore export only
-  controllers: [LocalMultipartUploadController],
-  providers: [LocalMultipartUploadService],
-})
-export class LocalMultipartUploadModule {}
-
-@Module({
-  imports: [AsyncProcessingModule],
-  controllers: [ObjectStoreUploadController],
-  providers: [
-    ObjectStoreUploadService,
-    PendingObjectUploadStore,
-    S3PresignedPutService,
-    CosScopedStsService,
-    AliyunOssPresignedPutService,
-  ],
-})
-export class ObjectStoreUploadModule {}
-```
-
-`LocalMultipartUploadService` injects `UploadSessionStore` and `EventEmitter2` for autoStart.
+Compose the route plugins at the app entrypoint with `new Elysia().use(localMultipartUploadRoutes).use(objectStoreUploadRoutes)`. Pass `UploadSessionStore` and the in-process event bus to the upload services by constructor or function arguments; no framework-specific module metadata is required.
 
 ## Upload Layer Invariants
 
@@ -606,8 +595,8 @@ A sample app may call `ProcessingSourceReader.deleteLocator` (or `unlink` / obje
 ```text
 - [ ] multipart/form-data: file fields = sourceIds; domainKind required (route)
 - [ ] sourceSpecs from DomainRegistry per domainKind
-- [ ] diskStorage — server paths only; rollback savedPaths on failure
-- [ ] Deferred: UploadSessionStore.save → return { uploadSessionId } only
+- [ ] disk staging — server paths only; rollback savedPaths on failure
+- [ ] Deferred: UploadSessionStore.save, then return { uploadSessionId } only
 - [ ] autoStart: emit processing.start-requested; return { accepted: true }
 - [ ] Never call startProcessing from upload code
 - [ ] Document sourceId field names for the client

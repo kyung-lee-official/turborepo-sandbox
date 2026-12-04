@@ -43,7 +43,7 @@ Chapter: [Layer 3](../03-async-processing-core-layer/README.md) (lock, SSE), [La
 | ------------------------------------ | ------------------------------ | ------------------------------------------------------ |
 | `UPLOAD_FORM_RESERVED_KEYS`          | `autoStart`, `uploadSessionId` | Excluded from `UploadSession.context`                  |
 | `DEFAULT_TABULAR_XLSX_MIMES`         | XLSX + octet-stream            | Default MIME allowlist when domain omits upload policy |
-| `DEFAULT_UPLOAD_MAX_BYTES`           | 200 MiB                        | Multer size limit when env unset                       |
+| `DEFAULT_UPLOAD_MAX_BYTES`           | 200 MiB                        | Upload size limit when env unset                       |
 | `PROCESSING_UPLOAD_BASE_DIR_ENV`     | env name                       | Local disk root for multipart files                    |
 | `PROCESSING_UPLOAD_MAX_BYTES_ENV`    | env name                       | Override max upload bytes                              |
 | `DEFAULT_PENDING_UPLOAD_TTL_SECONDS` | 86400                          | S3/COS pending state between initiate and complete     |
@@ -89,6 +89,8 @@ Chapter: [Layer 2: Start Processing Adapter Layer](../02-start-processing-adapte
 
 Payload carries `{ jobId, domainKind, manifestId }` only. See [Appendix B](../appendix-b-shared-types/README.md).
 
+Run CPU-heavy domains in a separate worker process; see [Layer 3: Process Isolation](../03-async-processing-core-layer/README.md#process-isolation).
+
 ### Active job lock
 
 | Constant                    | Default | Role                                             |
@@ -123,8 +125,8 @@ Chapter: [Layer 3: Async Processing Core Layer](../03-async-processing-core-laye
 
 [`04-domain-business-layer/domain.constants.ts`](./04-domain-business-layer/domain.constants.ts)
 
-| Constant                      | Default | Role                                                                                         |
-| ----------------------------- | ------- | -------------------------------------------------------------------------------------------- |
+| Constant                      | Default | Role                                                                                       |
+| ----------------------------- | ------- | ------------------------------------------------------------------------------------------ |
 | `DOMAIN_PROGRESS_THROTTLE_MS` | 1000    | Min gap between `validating_rows` / `saving_database` emissions; trailing timer fills gaps |
 
 Implementations may export the same value as `DOMAIN_PROGRESS_EMIT_INTERVAL_MS` from `create-throttled-domain-progress.ts`.
@@ -137,22 +139,22 @@ Chapter: [Layer 4: Domain Business Layer](../04-domain-business-layer/README.md)
 
 ## HTTP Routes (reference)
 
-Book convention: upload and start share `@Controller("app/async-processing")`. Job routes use `@Controller("jobs")` under global prefix `app/async-processing`.
+Book convention: upload and start routes live under `/app/async-processing`; job routes use `/app/async-processing/jobs`.
 
-| Method | Path |
-| ------ | ---- |
-| `POST` | `/app/async-processing/:domainKind/upload` |
-| `POST` | `/app/async-processing/:domainKind/upload/s3/initiate` |
-| `POST` | `/app/async-processing/:domainKind/upload/s3/complete` |
-| `POST` | `/app/async-processing/:domainKind/upload/cos/initiate` |
-| `POST` | `/app/async-processing/:domainKind/upload/cos/complete` |
+| Method | Path                                                           |
+| ------ | -------------------------------------------------------------- |
+| `POST` | `/app/async-processing/:domainKind/upload`                     |
+| `POST` | `/app/async-processing/:domainKind/upload/s3/initiate`         |
+| `POST` | `/app/async-processing/:domainKind/upload/s3/complete`         |
+| `POST` | `/app/async-processing/:domainKind/upload/cos/initiate`        |
+| `POST` | `/app/async-processing/:domainKind/upload/cos/complete`        |
 | `POST` | `/app/async-processing/:domainKind/upload/aliyun-oss/initiate` |
 | `POST` | `/app/async-processing/:domainKind/upload/aliyun-oss/complete` |
-| `POST` | `/app/async-processing/start` |
-| `GET`  | `/app/async-processing/jobs` |
-| `GET`  | `/app/async-processing/jobs/:jobId` |
-| `GET`  | `/app/async-processing/jobs/:jobId/events` |
-| `GET`  | `/app/async-processing/jobs/:jobId/errors` |
+| `POST` | `/app/async-processing/start`                                  |
+| `GET`  | `/app/async-processing/jobs`                                   |
+| `GET`  | `/app/async-processing/jobs/:jobId`                            |
+| `GET`  | `/app/async-processing/jobs/:jobId/events`                     |
+| `GET`  | `/app/async-processing/jobs/:jobId/errors`                     |
 
 ---
 
